@@ -1,6 +1,8 @@
 include_guard(GLOBAL)
 
-if(APPLE)
+if(NOGRAPHICSAPI_USE_WEBGPU)
+    set(NOGRAPHICSAPI_SHADER_EXTENSION wgsl CACHE INTERNAL "Native shader artifact extension" FORCE)
+elseif(APPLE)
     set(NOGRAPHICSAPI_SHADER_EXTENSION metallib CACHE INTERNAL "Native shader artifact extension" FORCE)
 else()
     set(NOGRAPHICSAPI_SHADER_EXTENSION shader CACHE INTERNAL "Native shader artifact extension" FORCE)
@@ -27,6 +29,9 @@ function(NoGraphicsAPI_compile_slang output source entry stage)
     if(SLANG_UNPARSED_ARGUMENTS)
         message(FATAL_ERROR "Unknown NoGraphicsAPI_compile_slang arguments: ${SLANG_UNPARSED_ARGUMENTS}")
     endif()
+    if(NOGRAPHICSAPI_USE_WEBGPU AND stage STREQUAL "mesh")
+        set(stage "vertex")
+    endif()
     cmake_path(ABSOLUTE_PATH output BASE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}" NORMALIZE)
     cmake_path(ABSOLUTE_PATH source BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" NORMALIZE)
     get_filename_component(output_dir "${output}" DIRECTORY)
@@ -47,7 +52,30 @@ function(NoGraphicsAPI_compile_slang output source entry stage)
         list(APPEND options "-D${define}")
     endforeach()
     list(APPEND options ${SLANG_OPTIONS})
-    if(APPLE)
+    if(EMSCRIPTEN)
+        list(APPEND options "-D__EMSCRIPTEN__")
+        if(CMAKE_SIZEOF_VOID_P EQUAL 8 OR "${CMAKE_CXX_FLAGS} ${CMAKE_EXE_LINKER_FLAGS} ${SLANG_DEFINES} ${SLANG_OPTIONS}" MATCHES "MEMORY64=[12]|wasm64")
+            list(APPEND options "-D__wasm64__")
+        else()
+            list(APPEND options "-D__wasm32__")
+        endif()
+    endif()
+    if(NOGRAPHICSAPI_USE_WEBGPU)
+        NoGraphicsAPI_require_tool_version("${NOGRAPHICSAPI_SLANGC}" -version Slang 2026.18.2 "([0-9]+\\.[0-9]+(\\.[0-9]+)?)")
+        string(TOUPPER "${stage}" stage_upper)
+        string(TOLOWER "${stage}" stage_lower)
+        add_custom_command(OUTPUT "${output}"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${output_dir}"
+            COMMAND "${NOGRAPHICSAPI_SLANGC}" "${source}" -target wgsl -DNOGRAPHICSAPI_WEBGPU
+                -fwgsl-bda-resource-table -fvk-invert-y -fvk-use-c-layout -matrix-layout-row-major
+                "-D__${stage_upper}__" "-D__${stage_lower}__"
+                "-DNOGRAPHICSAPI_STAGE_${stage_upper}" "-DNOGRAPHICSAPI_STAGE_${stage_lower}"
+                -entry "${entry}" -stage "${stage}" "${options}" -depfile "${output}.d" -o "${output}"
+            DEPENDS "${source}" ${SLANG_DEPENDS} "${CMAKE_CURRENT_FUNCTION_LIST_FILE}"
+            DEPFILE "${output}.d"
+            COMMAND_EXPAND_LISTS VERBATIM
+            COMMENT "Compiling Slang ${stage} shader ${entry} to WGSL")
+    elseif(APPLE)
         NoGraphicsAPI_require_tool_version("${NOGRAPHICSAPI_SLANGC}" -version Slang 2026.18.2 "([0-9]+\\.[0-9]+(\\.[0-9]+)?)")
         find_program(NOGRAPHICSAPI_XCRUN NAMES xcrun REQUIRED)
         if(CMAKE_SYSTEM_NAME STREQUAL "iOS")

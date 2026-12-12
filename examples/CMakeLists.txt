@@ -1,20 +1,41 @@
 function(NoGraphicsAPI_add_example target)
     add_executable(${target} ${ARGN})
+    set(embed_deps "")
     foreach(source IN LISTS ARGN)
         if(source MATCHES "\\.slang$")
             set_source_files_properties(${source} PROPERTIES HEADER_FILE_ONLY TRUE)
             source_group("Shaders" FILES ${source})
+        elseif(source MATCHES "\\.(wgsl|rgba8)$")
+            list(APPEND embed_deps "${source}")
         endif()
     endforeach()
     NoGraphicsAPI_disable_exceptions(${target})
     target_link_libraries(${target} PRIVATE NoGraphicsAPI_example_support)
+    if(EMSCRIPTEN)
+        string(REGEX REPLACE "^example_" "" target_short "${target}")
+        set_target_properties(${target} PROPERTIES
+            OUTPUT_NAME "${target_short}"
+            SUFFIX ".html"
+            LINK_DEPENDS "${embed_deps}"
+        )
+        target_link_options(${target} PRIVATE
+            "--use-port=${EMDAWNWEBGPU_PORT}"
+            "-sUSE_WEBGPU=0"
+            "-sDISABLE_EXCEPTION_THROWING=0"
+            "-sALLOW_MEMORY_GROWTH=1"
+            "-sEXPORTED_RUNTIME_METHODS=ccall,cwrap,UTF8ToString"
+            "--shell-file=${PROJECT_SOURCE_DIR}/examples/common/html_shell.html"
+        )
+    endif()
 endfunction()
 
 add_library(NoGraphicsAPI_example_support STATIC
     common/example_support.cpp
     common/example_support.hpp
 )
-if(APPLE)
+if(EMSCRIPTEN)
+    target_sources(NoGraphicsAPI_example_support PRIVATE common/example_window_emscripten.cpp)
+elseif(APPLE)
     target_sources(NoGraphicsAPI_example_support PRIVATE common/example_window_macos.mm)
     target_link_libraries(NoGraphicsAPI_example_support PRIVATE "-framework AppKit" "-framework QuartzCore")
     target_compile_options(NoGraphicsAPI_example_support PRIVATE -fno-objc-arc)
