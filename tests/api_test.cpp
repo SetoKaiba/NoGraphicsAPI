@@ -164,12 +164,14 @@ static_assert(static_cast<uint8>(gpu::Error::none) == 0 &&
               static_cast<uint8>(gpu::Error::driver_error) == 3 &&
               static_cast<uint8>(gpu::Error::out_of_memory) == 4);
 static_assert(static_cast<uint32>(gpu::TextureUsage::sampled | gpu::TextureUsage::storage) == 3);
+static_assert(static_cast<uint32>(gpu::TextureUsage::transient_attachment) == (1u << 6u));
 static_assert(static_cast<uint64>(gpu::Stage::vertex | gpu::Stage::fragment) == 68);
 static_assert(static_cast<uint64>(gpu::Stage::task) == (1ull << 3u));
 static_assert(static_cast<uint64>(gpu::Stage::all_commands) == (1ull << 11u));
 static_assert(static_cast<uint64>(gpu::Stage::all_commands | gpu::Stage::host) ==
               ((1ull << 11u) | (1ull << 10u)));
 static_assert(static_cast<uint64>(gpu::Access::shader_read | gpu::Access::shader_write) == 12);
+static_assert(static_cast<uint64>(gpu::Access::input_attachment_read) == (1ull << 13u));
 
 using ConstWordSpan = gpu::Span<const uint32>;
 using MutableWordSpan = gpu::Span<uint32>;
@@ -342,7 +344,8 @@ static_assert(default_caps.device_name == nullptr && default_caps.max_push_data_
               default_caps.texture_heap_alignment == 0 &&
               !default_caps.texture_compression_bc &&
               !default_caps.texture_compression_astc && !default_caps.storage_input_output16 && !default_caps.indirect_mesh_draw &&
-              !default_caps.storage_push_constant16 && !default_caps.storage_root16);
+              !default_caps.storage_push_constant16 && !default_caps.storage_root16 &&
+              !default_caps.descriptor_buffer_fallback && !default_caps.transient_attachments && !default_caps.framebuffer_fetch);
 constexpr gpu::DeviceInit default_device_init{};
 static_assert(default_device_init.device == nullptr &&
               default_device_init.error == gpu::Error::none);

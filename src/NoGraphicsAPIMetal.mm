@@ -131,14 +131,15 @@ MTLTextureDescriptor* texture_descriptor(const TextureDesc& desc)
     result.mipmapLevelCount = desc.mip_levels;
     result.arrayLength = desc.type == TextureType::cube_array ? desc.layer_count / 6 :
                          desc.type == TextureType::two_d_array ? desc.layer_count : 1;
-    result.storageMode = MTLStorageModePrivate;
+    const bool transient = has_usage(desc.usage, TextureUsage::transient_attachment);
+    result.storageMode = transient ? MTLStorageModeMemoryless : MTLStorageModePrivate;
     result.hazardTrackingMode = MTLHazardTrackingModeUntracked;
     result.usage = MTLTextureUsageUnknown;
     if (has_usage(desc.usage, TextureUsage::sampled)) result.usage |= MTLTextureUsageShaderRead;
     if (has_usage(desc.usage, TextureUsage::storage)) result.usage |= MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
     if (has_usage(desc.usage, TextureUsage::color_attachment) || has_usage(desc.usage, TextureUsage::depth_stencil_attachment))
         result.usage |= MTLTextureUsageRenderTarget;
-    if (desc.mutable_format || get_texture_format_info(desc.format).stencil) result.usage |= MTLTextureUsagePixelFormatView;
+    if (!transient && (desc.mutable_format || get_texture_format_info(desc.format).stencil)) result.usage |= MTLTextureUsagePixelFormatView;
     return result;
 }
 
@@ -698,6 +699,11 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
         snprintf(device->name, sizeof(device->name), "%s", device->metal.name.UTF8String);
         mach_timebase_info_data_t timebase = {};
         mach_timebase_info(&timebase);
+#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
+        const bool apple_tbdr_fbf = false;
+#else
+        const bool apple_tbdr_fbf = [device->metal supportsFamily:MTLGPUFamilyApple2];
+#endif
         device->caps = {
             .device_name = device->name,
             .queue_count = device->caps.queue_count,
@@ -714,6 +720,8 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
             .indirect_mesh_draw = [device->metal supportsFamily:MTLGPUFamilyApple9],
             .storage_push_constant16 = false,
             .storage_root16 = true,
+            .transient_attachments = apple_tbdr_fbf,
+            .framebuffer_fetch = apple_tbdr_fbf,
         };
         if (desc.window)
         {
@@ -806,6 +814,13 @@ bool supports_texture_format(const Device* device, Format format, TextureUsage u
     }
     if (has_usage(usage, TextureUsage::color_attachment) && (compressed || info.depth || info.stencil)) return false;
     if (has_usage(usage, TextureUsage::depth_stencil_attachment) && !(info.depth || info.stencil)) return false;
+    if (has_usage(usage, TextureUsage::transient_attachment))
+    {
+        if (!device->caps.transient_attachments) return false;
+        if (!has_usage(usage, TextureUsage::color_attachment) && !has_usage(usage, TextureUsage::depth_stencil_attachment)) return false;
+        if (has_usage(usage, TextureUsage::sampled) || has_usage(usage, TextureUsage::storage) ||
+            has_usage(usage, TextureUsage::transfer_source) || has_usage(usage, TextureUsage::transfer_destination)) return false;
+    }
     return true;
 }
 
@@ -987,6 +1002,15 @@ SizeAlign get_texture_size_align(Device* device, const TextureDesc& desc) noexce
             report_error("unsupported texture format or usage", nil);
             return {};
         }
+        if (has_usage(desc.usage, TextureUsage::transient_attachment))
+        {
+            if (desc.type != TextureType::two_d || desc.mip_levels != 1 || desc.layer_count != 1)
+            {
+                report_error("transient textures require single-mip 2D descriptors", nil);
+                return {};
+            }
+            return {.size = 0, .align = 1};
+        }
         MTLTextureDescriptor* descriptor = texture_descriptor(desc);
         const MTLSizeAndAlign result = [device->metal heapTextureSizeAndAlignWithDescriptor:descriptor];
         [descriptor release];
@@ -1000,12 +1024,21 @@ Texture* create_texture(Device* device, const TextureDesc& desc, const TextureHe
 {
     @autoreleasepool
     {
-        assert(device && heap.owner && heap.owner->device == device);
+        const bool transient = has_usage(desc.usage, TextureUsage::transient_attachment);
+        assert(device && (transient ? (!heap.owner || heap.owner->device == device) : (heap.owner && heap.owner->device == device)));
+        if (transient && (!supports_texture_format(device, desc.format, desc.usage) ||
+            desc.type != TextureType::two_d || desc.mip_levels != 1 || desc.layer_count != 1))
+        {
+            report_error("transient texture", nil);
+            return nullptr;
+        }
         MTLTextureDescriptor* descriptor = texture_descriptor(desc);
-        id<MTLTexture> texture = [heap.owner->heap newTextureWithDescriptor:descriptor offset:offset];
+        id<MTLTexture> texture = transient
+            ? [device->metal newTextureWithDescriptor:descriptor]
+            : [heap.owner->heap newTextureWithDescriptor:descriptor offset:offset];
         [descriptor release];
         if (!texture) { report_error("texture", nil); return nullptr; }
-        if (device->shader_validation) add_resident(device, texture);
+        if (!transient && device->shader_validation) add_resident(device, texture);
         return new Texture{.device = device, .texture = texture, .desc = desc};
     }
 }
@@ -1015,7 +1048,8 @@ void destroy_texture(Texture* texture) noexcept
     @autoreleasepool
     {
         if (!texture) return;
-        if (texture->device->shader_validation) remove_resident(texture->device, texture->texture);
+        if (!has_usage(texture->desc.usage, TextureUsage::transient_attachment) && texture->device->shader_validation)
+            remove_resident(texture->device, texture->texture);
         [texture->texture release];
         delete texture;
     }
@@ -1649,7 +1683,11 @@ void barrier(CommandBuffer* commands, Stage before, Access before_access, Stage 
 {
     @autoreleasepool
     {
-        assert(!commands->render);
+        if (commands->render)
+        {
+            assert((static_cast<uint64>(after_access) & static_cast<uint64>(Access::input_attachment_read)) != 0);
+            return;
+        }
         (void)after_access;
         const MTLStages source = barrier_stages(before, true);
         const MTLStages destination = barrier_stages(after, false);

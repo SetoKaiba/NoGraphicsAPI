@@ -274,6 +274,7 @@ enum class TextureUsage : uint32
     depth_stencil_attachment = 1u << 3u,
     transfer_source = 1u << 4u,
     transfer_destination = 1u << 5u,
+    transient_attachment = 1u << 6u,
 };
 
 enum class TextureDescriptorType : uint8
@@ -427,6 +428,7 @@ enum class Access : uint64
     host_read = 1ull << 10u,
     descriptor_read = 1ull << 11u,
     host_write = 1ull << 12u, // Only for host writes after submit. Submission already supplies the host-to-device dependency for earlier writes.
+    input_attachment_read = 1ull << 13u,
 };
 
 constexpr Access operator|(Access lhs, Access rhs) noexcept
@@ -458,6 +460,8 @@ struct DeviceCaps
     bool storage_push_constant16 = false; // Vulkan-only capability; not needed for 16-bit members of GPU roots.
     bool storage_root16 = false; // GPU roots can contain 16-bit floating-point and integer members.
     bool descriptor_buffer_fallback = false; // Vulkan is using the optional descriptor-buffer fallback. Always false on Metal.
+    bool transient_attachments = false;
+    bool framebuffer_fetch = false;
 };
 
 enum class ColorSpace : uint32 { srgb, extended_srgb_linear };

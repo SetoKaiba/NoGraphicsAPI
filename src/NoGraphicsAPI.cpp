@@ -387,7 +387,8 @@ constexpr uint32 known_texture_usage_bits =
     static_cast<uint32>(TextureUsage::color_attachment) |
     static_cast<uint32>(TextureUsage::depth_stencil_attachment) |
     static_cast<uint32>(TextureUsage::transfer_source) |
-    static_cast<uint32>(TextureUsage::transfer_destination);
+    static_cast<uint32>(TextureUsage::transfer_destination) |
+    static_cast<uint32>(TextureUsage::transient_attachment);
 
 [[maybe_unused]] bool has_valid_texture_usage_bits(TextureUsage usage) noexcept
 {
@@ -495,6 +496,7 @@ VkAccessFlags2 to_vk(Access accesses, bool descriptor_heap)
     if (has_flag(accesses, Access::host_write)) result |= VK_ACCESS_2_HOST_WRITE_BIT;
     if (has_flag(accesses, Access::descriptor_read)) result |= descriptor_heap
         ? VK_ACCESS_2_SAMPLER_HEAP_READ_BIT_EXT | VK_ACCESS_2_RESOURCE_HEAP_READ_BIT_EXT : VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT;
+    if (has_flag(accesses, Access::input_attachment_read)) result |= VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT;
     return result;
 }
 
@@ -695,6 +697,7 @@ struct CommandBuffer
     Swapchain* swapchain = nullptr;
     bool submitted = false;
     bool has_epilogue = false;
+    bool rendering = false;
     TextureDescriptorHeap* texture_descriptors = nullptr;
     SamplerDescriptorHeap* sampler_descriptors = nullptr;
     VkQueueFlags queue_flags = 0;
@@ -1426,16 +1429,19 @@ struct Texture
 {
     Device* state = nullptr;
     VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory owned_memory = VK_NULL_HANDLE;
     uint32 width = 0;
     uint32 height = 0;
     uint32 depth = 0;
     uint32 layer_count = 0;
     TextureType type = TextureType::two_d;
     Format format = Format::rgba8_unorm;
+    bool input_attachment = false;
 
     ~Texture()
     {
-        vkDestroyImage(state->device, image, nullptr);
+        if (image) vkDestroyImage(state->device, image, nullptr);
+        if (owned_memory) vkFreeMemory(state->device, owned_memory, nullptr);
     }
 };
 
@@ -1508,6 +1514,7 @@ void flush_barriers(CommandBuffer* commands) noexcept
     if (!commands->pending_barrier.sType && !commands->acquire_barrier.image) return;
     const VkDependencyInfo dependency{
         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .dependencyFlags = static_cast<VkDependencyFlags>(commands->rendering ? VK_DEPENDENCY_BY_REGION_BIT : 0u),
         .memoryBarrierCount = commands->pending_barrier.sType ? 1u : 0u,
         .pMemoryBarriers = &commands->pending_barrier,
         .imageMemoryBarrierCount = commands->acquire_barrier.image ? 1u : 0u,
@@ -1617,6 +1624,7 @@ struct Candidate
     bool storage_input_output16 = false;
     bool storage_push_constant16 = false;
     bool uniform_buffer16 = false;
+    bool dynamic_rendering_local_read = false;
     bool khr_swapchain_maintenance1 = false;
     bool swapchain_maintenance = false;
     bool relative_present = false;
@@ -1783,6 +1791,7 @@ Error inspect_candidate(VkPhysicalDevice physical_device, VkSurfaceKHR surface, 
     result.storage_input_output16 = features.vulkan11.storageInputOutput16 == VK_TRUE;
     result.storage_push_constant16 = features.vulkan11.storagePushConstant16 == VK_TRUE;
     result.uniform_buffer16 = native_heap && features.vulkan11.uniformAndStorageBuffer16BitAccess == VK_TRUE;
+    result.dynamic_rendering_local_read = features.vulkan14.dynamicRenderingLocalRead == VK_TRUE;
     result.khr_swapchain_maintenance1 = khr_swapchain_maintenance1;
     result.relative_present = features.present_timing.presentAtRelativeTime == VK_TRUE;
     result.swapchain_maintenance = surface && features.swapchain_maintenance1.swapchainMaintenance1 == VK_TRUE;
@@ -2241,6 +2250,7 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
     enabled_features.vulkan13.dynamicRendering = VK_TRUE;
     enabled_features.vulkan13.maintenance4 = VK_TRUE;
     enabled_features.vulkan14.maintenance5 = VK_TRUE;
+    enabled_features.vulkan14.dynamicRenderingLocalRead = selected.dynamic_rendering_local_read ? VK_TRUE : VK_FALSE;
     enabled_features.descriptor_heap.descriptorHeap = VK_TRUE;
     enabled_features.descriptor_buffer.descriptorBuffer = VK_TRUE;
     enabled_features.address_commands.deviceAddressCommands = selected.address_commands;
@@ -2422,6 +2432,8 @@ DeviceInit create_device(const DeviceDesc& desc) noexcept
         .storage_push_constant16 = selected.storage_push_constant16,
         .storage_root16 = !selected.descriptor_heap || selected.uniform_buffer16,
         .descriptor_buffer_fallback = !selected.descriptor_heap,
+        .transient_attachments = true,
+        .framebuffer_fetch = selected.dynamic_rendering_local_read,
     };
     if (presentation)
     {
@@ -3081,6 +3093,7 @@ void prepare_texture(Device& device, const TextureDesc& desc, PreparedTexture& o
     output.format_list.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
     output.image_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
 
+    const bool transient = has_flag(desc.usage, TextureUsage::transient_attachment);
     VkImageUsageFlags usage = 0;
     if (has_flag(desc.usage, TextureUsage::sampled)) usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
     if (has_flag(desc.usage, TextureUsage::storage)) usage |= VK_IMAGE_USAGE_STORAGE_BIT;
@@ -3088,6 +3101,15 @@ void prepare_texture(Device& device, const TextureDesc& desc, PreparedTexture& o
     if (has_flag(desc.usage, TextureUsage::depth_stencil_attachment)) usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     if (has_flag(desc.usage, TextureUsage::transfer_source)) usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     if (has_flag(desc.usage, TextureUsage::transfer_destination)) usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (transient)
+    {
+        usage |= VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+    }
+    else if (device.caps.framebuffer_fetch &&
+             (has_flag(desc.usage, TextureUsage::color_attachment) || has_flag(desc.usage, TextureUsage::depth_stencil_attachment)))
+    {
+        usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+    }
 
     const VkImageType image_type = to_vk(desc.type);
     const VkFormat format = to_vk(desc.format);
@@ -3175,12 +3197,21 @@ void destroy_texture_heap(const TextureHeap& heap) noexcept
 SizeAlign get_texture_size_align(Device* device, const TextureDesc& desc) noexcept
 {
     assert(device && "get_texture_size_align called with a null device");
+    if (has_flag(desc.usage, TextureUsage::transient_attachment) && !supports_texture_format(device, desc.format, desc.usage))
+    {
+        if (error_callback) error_callback("The GPU cannot create the requested transient texture format or usage.", false);
+        return {};
+    }
     PreparedTexture texture{};
     prepare_texture(*device, desc, texture);
     if (!supports_image_create_info(*device, texture.image_info))
     {
         if (error_callback) error_callback("The GPU cannot create the requested texture format, usage, or extent.", false);
         return {};
+    }
+    if (has_flag(desc.usage, TextureUsage::transient_attachment))
+    {
+        return {.size = 0, .align = 1};
     }
     const VkMemoryRequirements requirements = image_memory_requirements(*device, texture.image_info);
     return {
@@ -3191,7 +3222,8 @@ SizeAlign get_texture_size_align(Device* device, const TextureDesc& desc) noexce
 
 Texture* create_texture(Device* device, const TextureDesc& desc, const TextureHeap& heap, uint64 offset) noexcept
 {
-    assert(device && heap.owner && heap.owner->state == device);
+    const bool transient = has_flag(desc.usage, TextureUsage::transient_attachment);
+    assert(device && (transient ? (!heap.owner || heap.owner->state == device) : (heap.owner && heap.owner->state == device)));
     PreparedTexture texture{};
     prepare_texture(*device, desc, texture);
 
@@ -3203,12 +3235,60 @@ Texture* create_texture(Device* device, const TextureDesc& desc, const TextureHe
         .layer_count = desc.layer_count,
         .type = desc.type,
         .format = desc.format,
+        .input_attachment = (texture.image_info.usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) != 0,
     };
     if (error_from_vk(vkCreateImage(device->device, &texture.image_info, nullptr, &result->image), "vkCreateImage") != Error::none)
     {
         result->image = VK_NULL_HANDLE;
         delete result;
         return nullptr;
+    }
+    if (transient)
+    {
+        VkMemoryRequirements requirements{};
+        vkGetImageMemoryRequirements(device->device, result->image, &requirements);
+        uint32 memory_type = VK_MAX_MEMORY_TYPES;
+        for (uint32 index = 0; index < device->memory_properties.memoryTypeCount; ++index)
+        {
+            if ((requirements.memoryTypeBits & (1u << index)) == 0) continue;
+            const VkMemoryPropertyFlags flags = device->memory_properties.memoryTypes[index].propertyFlags;
+            if ((flags & (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT)) ==
+                (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT))
+            {
+                memory_type = index;
+                break;
+            }
+            if (memory_type == VK_MAX_MEMORY_TYPES && (flags & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) != 0)
+            {
+                memory_type = index;
+            }
+        }
+        if (memory_type == VK_MAX_MEMORY_TYPES)
+        {
+            if (!device->find_memory_type(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, 1, memory_type,
+                                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+            {
+                memory_type = device->texture_memory_type;
+            }
+        }
+        const VkMemoryAllocateInfo allocate_info{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = requirements.size,
+            .memoryTypeIndex = memory_type,
+        };
+        if (error_from_vk(vkAllocateMemory(device->device, &allocate_info, nullptr, &result->owned_memory),
+                          "vkAllocateMemory (transient texture)", requirements.size) != Error::none)
+        {
+            result->owned_memory = VK_NULL_HANDLE;
+            delete result;
+            return nullptr;
+        }
+        if (error_from_vk(vkBindImageMemory(device->device, result->image, result->owned_memory, 0), "vkBindImageMemory") != Error::none)
+        {
+            delete result;
+            return nullptr;
+        }
+        return result;
     }
     if (error_from_vk(vkBindImageMemory(device->device, result->image, heap.owner->memory, offset), "vkBindImageMemory") != Error::none)
     {
@@ -3263,8 +3343,9 @@ RenderView* create_render_view(Texture* texture, const RenderViewDesc& desc) noe
     };
     const VkImageViewUsageCreateInfo view_usage{
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
-        .usage = VkImageUsageFlags(image_aspects(texture->format) == VK_IMAGE_ASPECT_COLOR_BIT
-            ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT),
+        .usage = VkImageUsageFlags((image_aspects(texture->format) == VK_IMAGE_ASPECT_COLOR_BIT
+            ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) |
+            (texture->input_attachment ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0u)),
     };
     const VkImageViewCreateInfo view_info{
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
@@ -3962,6 +4043,7 @@ CommandBuffer* begin_commands(CommandPool* pool) noexcept
     commands->acquire_barrier = {};
     commands->submitted = false;
     commands->has_epilogue = false;
+    commands->rendering = false;
     commands->texture_descriptors = nullptr;
     commands->sampler_descriptors = nullptr;
     if (commands->timestamp_pool)
@@ -4230,6 +4312,18 @@ bool supports_texture_format(const Device* device, Format format, TextureUsage u
     if (info.depth && info.stencil && (has_flag(usage, TextureUsage::transfer_source) || has_flag(usage, TextureUsage::transfer_destination)))
     {
         return false;
+    }
+    if (has_flag(usage, TextureUsage::transient_attachment))
+    {
+        if (!has_flag(usage, TextureUsage::color_attachment) && !has_flag(usage, TextureUsage::depth_stencil_attachment))
+        {
+            return false;
+        }
+        if (has_flag(usage, TextureUsage::sampled) || has_flag(usage, TextureUsage::storage) ||
+            has_flag(usage, TextureUsage::transfer_source) || has_flag(usage, TextureUsage::transfer_destination))
+        {
+            return false;
+        }
     }
     switch (texture_compression(format))
     {
@@ -4537,6 +4631,7 @@ void begin_render_pass(CommandBuffer* commands, const RenderingDesc& desc, Rende
         .pStencilAttachment = desc.stencil.render_view ? &stencil_attachment : nullptr,
     };
     vkCmdBeginRendering(commands->command_buffer, &rendering_info);
+    commands->rendering = true;
 
     set_viewport(commands, {.width = static_cast<float>(area_view->width), .height = static_cast<float>(area_view->height)});
     set_scissor(commands, {.width = area_view->width, .height = area_view->height});
@@ -4548,6 +4643,7 @@ void end_render_pass(CommandBuffer* commands) noexcept
     assert(commands);
     flush_barriers(commands);
     vkCmdEndRendering(commands->command_buffer);
+    commands->rendering = false;
 }
 
 void draw(CommandBuffer* commands, const void* root, uint32 vertex_count, uint32 instance_count, uint32 first_vertex, uint32 first_instance) noexcept
